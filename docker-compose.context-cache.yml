@@ -1,0 +1,29 @@
+services:
+  context-cache-gateway:
+    build:
+      context: .
+      dockerfile: context-cache-gateway/Dockerfile
+    environment:
+      LITELLM_INTERNAL_URL: ${LITELLM_INTERNAL_URL:-http://litellm:4000}
+      PRIVACY_POLICY_PATH: /app/privacy/policies.yaml
+      GATEWAY_HOST: ${GATEWAY_HOST:-0.0.0.0}
+      GATEWAY_PORT: ${GATEWAY_PORT:-4100}
+      GATEWAY_HTTP_TIMEOUT_SECONDS: ${GATEWAY_HTTP_TIMEOUT_SECONDS:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CACHE_BACKEND: ${CACHE_BACKEND:-redis}
+      CACHE_REDIS_URL: ${CACHE_REDIS_URL:-redis://context-cache-redis:6379/0}
+      CACHE_NAMESPACE: ${CACHE_NAMESPACE:-litellm-router}
+      CACHE_DEFAULT_TTL_SECONDS: ${CACHE_DEFAULT_TTL_SECONDS:-300}
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1:}${GATEWAY_PORT:-4100}:4100"
+    depends_on:
+      litellm:
+        condition: service_started
+      context-cache-redis:
+        condition: service_started
+  context-cache-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+  
