@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Any
 
@@ -12,6 +13,7 @@ from authorization import evaluate_cache_eligibility
 from cache_backend import CacheBackend, CacheBackendError
 from cache_entry import CacheEntry, CacheEntryRejected, deserialize_cache_entry, serialize_cache_entry
 from cache_factory import build_cache_backend
+from cache_scope import TrustedCacheScope, trusted_cache_scope
 from config import ExactCacheSettings, settings
 from exact_cache_key import ExactCacheKeyResult, build_exact_cache_key
 from litellm_client import LiteLLMForwardClient
@@ -84,7 +86,8 @@ async def chat_completions(
     try:
         masked = privacy_adapter.mask_chat_completion(body)
         context = masked.context
-        cache_key = _cache_key_for_request(masked.body, identity, eligibility.eligible)
+        cache_scope = trusted_cache_scope(identity)
+        cache_key = _cache_key_for_request(masked.body, cache_scope, eligibility.eligible)
         if cache_key is not None:
             cached = await _cache_get(cache_key)
             if cached is not None:
@@ -94,7 +97,11 @@ async def chat_completions(
                     exact_cache_settings.key_version,
                     cached.status_code,
                 )
-                return JSONResponse(status_code=cached.status_code, content=cached.response, headers=cached.headers)
+                return JSONResponse(
+                    status_code=cached.status_code,
+                    content=copy.deepcopy(cached.response),
+                    headers=dict(cached.headers),
+                )
             log.debug(
                 "cache_miss_forwarding_upstream schema=%s key_version=%s",
                 exact_cache_settings.schema_version,
@@ -113,7 +120,7 @@ async def chat_completions(
                 },
             )
         if cache_key is not None and _response_is_cacheable(upstream):
-            await _cache_set(cache_key, masked.body, upstream, identity.scope_kind)
+            await _cache_set(cache_key, masked.body, upstream, "USER")
         restored = privacy_adapter.restore_response(upstream.json_body, context)
         return JSONResponse(status_code=upstream.status_code, content=restored, headers=_cacheable_headers(upstream.headers))
     except HTTPException:
@@ -162,7 +169,7 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
 
 def _cache_key_for_request(
     masked_body: dict[str, Any],
-    identity: Any,
+    cache_scope: TrustedCacheScope | None,
     eligible: bool,
 ) -> ExactCacheKeyResult | None:
     if cache_backend is None:
@@ -170,6 +177,9 @@ def _cache_key_for_request(
         return None
     if not eligible:
         log.debug("cache_bypass reason=eligibility_failed")
+        return None
+    if cache_scope is None:
+        log.debug("cache_bypass reason=stable_user_scope_not_available")
         return None
     admission = inspect_cache_admission(
         masked_body,
@@ -179,13 +189,13 @@ def _cache_key_for_request(
     if not admission.allowed:
         log.debug("cache_bypass reason=%s", admission.reason_code)
         return None
-    cache_key = build_exact_cache_key(masked_body, identity, exact_cache_settings)
+    cache_key = build_exact_cache_key(masked_body, cache_scope, exact_cache_settings)
     if not cache_key.cacheable:
         log.debug("cache_bypass reason=%s", cache_key.reason_code)
         return None
     log.debug(
         "cache_lookup_ready scope=%s schema=%s key_version=%s",
-        identity.scope_kind,
+        cache_scope.scope_kind,
         exact_cache_settings.schema_version,
         exact_cache_settings.key_version,
     )
@@ -214,15 +224,22 @@ async def _cache_get(cache_key: ExactCacheKeyResult) -> CacheEntry | None:
     if entry is None:
         log.warning("cache_entry_unusable")
         log.debug("cache_miss reason=entry_unusable")
+        await _evict_cache_entry(cache_key, "entry_unusable")
+        return None
+    if not _cached_entry_is_usable(entry):
+        log.warning("cache_entry_unusable")
+        log.debug("cache_miss reason=entry_schema_unexpected")
+        await _evict_cache_entry(cache_key, "entry_schema_unexpected")
         return None
     admission = inspect_cache_admission(
         {},
-        entry.response,
+        {"headers": entry.headers, "response": entry.response},
         sensitive_markers=exact_cache_settings.sensitive_markers,
     )
     if not admission.allowed:
         log.warning("cache_entry_unsafe")
         log.debug("cache_miss reason=entry_unsafe")
+        await _evict_cache_entry(cache_key, "entry_unsafe")
         return None
     return entry
 
@@ -265,6 +282,17 @@ async def _cache_set(
         log.warning("cache_store_failed")
 
 
+async def _evict_cache_entry(cache_key: ExactCacheKeyResult, reason: str) -> None:
+    backend = _active_cache_backend()
+    if backend is None or cache_key.key is None:
+        return
+    try:
+        await backend.delete(cache_key.key)
+        log.debug("cache_entry_evicted reason=%s", reason)
+    except CacheBackendError:
+        log.warning("cache_entry_evict_failed")
+
+
 def _active_cache_backend() -> CacheBackend | None:
     return cache_backend
 
@@ -275,8 +303,51 @@ def _response_is_cacheable(upstream: Any) -> bool:
         upstream.status_code == 200
         and isinstance(body, dict)
         and body.get("object") == "chat.completion"
-        and isinstance(body.get("choices"), list)
+        and "error" not in body
+        and _valid_chat_completion_response(body)
     )
+
+
+def _cached_entry_is_usable(entry: CacheEntry) -> bool:
+    return (
+        entry.status_code == 200
+        and entry.metadata.get("scope_kind") == "USER"
+        and set(key.lower() for key in entry.headers) <= _CACHEABLE_RESPONSE_HEADERS
+        and _valid_chat_completion_response(entry.response)
+    )
+
+
+def _valid_chat_completion_response(body: dict[str, Any]) -> bool:
+    if not isinstance(body.get("id"), str) or not body["id"]:
+        return False
+    if body.get("object") != "chat.completion":
+        return False
+    if not isinstance(body.get("created"), int):
+        return False
+    if not isinstance(body.get("model"), str) or not body["model"]:
+        return False
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return False
+        if not isinstance(choice.get("index"), int):
+            return False
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            return False
+        if message.get("role") != "assistant":
+            return False
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            return False
+        if "finish_reason" not in choice:
+            return False
+    usage = body.get("usage")
+    if usage is not None and not isinstance(usage, dict):
+        return False
+    return True
 
 
 def _cacheable_headers(headers: dict[str, str]) -> dict[str, str]:

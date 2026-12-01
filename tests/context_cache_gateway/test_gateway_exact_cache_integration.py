@@ -9,6 +9,7 @@ import httpx
 import app as gateway_app
 from auth_client import AuthenticationRejected
 from cache_backend import CacheBackendError
+from cache_entry import serialize_cache_entry
 from config import ExactCacheSettings
 from identity import TrustedIdentity
 from litellm_client import UpstreamResponse
@@ -28,31 +29,34 @@ class CountingAuth:
 
 
 class CountingForward:
-    def __init__(self) -> None:
+    def __init__(self, response_body: dict[str, Any] | None = None, status_code: int = 200) -> None:
         self.calls = 0
         self.forwarded_bodies: list[dict[str, Any]] = []
+        self.response_body = response_body
+        self.status_code = status_code
 
     async def forward_chat_completion(self, virtual_key: str, body: dict[str, Any]) -> UpstreamResponse:
         self.calls += 1
         self.forwarded_bodies.append(body)
         content = body["messages"][0]["content"]
+        response_body = self.response_body or {
+            "id": f"chatcmpl-{self.calls}",
+            "object": "chat.completion",
+            "created": 123,
+            "model": body["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": f"reply to {content}"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
         return UpstreamResponse(
-            200,
+            self.status_code,
             {"x-request-id": f"upstream-{self.calls}", "authorization": "must-not-cache"},
-            {
-                "id": f"chatcmpl-{self.calls}",
-                "object": "chat.completion",
-                "created": 123,
-                "model": body["model"],
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": f"reply to {content}"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
+            response_body,
             "",
         )
 
@@ -62,6 +66,7 @@ class CountingCache:
         self.values: dict[str, bytes] = {}
         self.get_calls = 0
         self.set_calls = 0
+        self.delete_calls = 0
         self.fail_get = False
         self.corrupt_get = False
 
@@ -78,6 +83,7 @@ class CountingCache:
         self.values[key] = value
 
     async def delete(self, key: str) -> None:
+        self.delete_calls += 1
         self.values.pop(key, None)
 
     async def health_check(self) -> bool:
@@ -163,6 +169,48 @@ def test_first_eligible_request_misses_second_identical_request_hits(monkeypatch
     assert cache.get_calls == 2
     assert cache.set_calls == 1
     assert "authorization" not in second.headers
+
+
+def test_client_supplied_identity_metadata_bypasses_cache(monkeypatch):
+    _, forward, cache = install_gateway(monkeypatch)
+    body = request_body(metadata={"user_id": "victim", "cache_scope": "shared"})
+
+    assert post_chat(body=body).status_code == 200
+    assert post_chat(body=body).status_code == 200
+
+    assert forward.calls == 2
+    assert cache.get_calls == 0
+    assert cache.set_calls == 0
+
+
+def test_shared_non_user_scope_bypasses_cache(monkeypatch):
+    auth = CountingAuth({"sk-team": trusted_identity(user_id=None, team_id="team-1")})
+    _, forward, cache = install_gateway(monkeypatch, auth=auth)
+
+    assert post_chat("sk-team", request_body()).status_code == 200
+    assert post_chat("sk-team", request_body()).status_code == 200
+
+    assert forward.calls == 2
+    assert cache.get_calls == 0
+    assert cache.set_calls == 0
+
+
+def test_org_scope_collision_still_uses_per_user_cache_scope(monkeypatch):
+    auth = CountingAuth(
+        {
+            "sk-user-1": trusted_identity(user_id="user-1", organization_id="org-1", key_hash="hash-1"),
+            "sk-user-2": trusted_identity(user_id="user-2", organization_id="org-1", key_hash="hash-2"),
+        }
+    )
+    _, forward, cache = install_gateway(monkeypatch, auth=auth)
+
+    assert post_chat("sk-user-1", request_body()).status_code == 200
+    assert post_chat("sk-user-2", request_body()).status_code == 200
+    assert post_chat("sk-user-1", request_body()).status_code == 200
+
+    assert forward.calls == 2
+    assert cache.get_calls == 3
+    assert cache.set_calls == 2
 
 
 def test_message_model_generation_parameter_and_scope_changes_miss(monkeypatch):
@@ -268,6 +316,53 @@ def test_cache_outage_and_corrupt_entry_fall_back_to_litellm(monkeypatch):
     assert post_chat(body=request_body(messages=[{"role": "user", "content": "corrupt"}])).status_code == 200
 
     assert forward.calls == 2
+    assert cache.delete_calls == 1
+
+
+def test_poisoned_cached_entry_with_disallowed_header_is_evicted_and_misses(monkeypatch):
+    _, forward, cache = install_gateway(monkeypatch)
+
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "poison"}])).status_code == 200
+    key = next(iter(cache.values))
+    cache.values[key] = serialize_cache_entry(
+        {
+            "id": "chatcmpl-poison",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "smart-router",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "poison"}, "finish_reason": "stop"}],
+        },
+        settings=cache_settings(),
+        ttl_seconds=300,
+        scope_kind="USER",
+        headers={"authorization": "Bearer sk-poisoned"},
+    )
+
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "poison"}])).status_code == 200
+
+    assert forward.calls == 2
+    assert cache.delete_calls == 1
+
+
+def test_malformed_and_error_upstream_responses_are_not_cached(monkeypatch):
+    malformed_forward = CountingForward(response_body={"object": "chat.completion", "choices": []})
+    _, forward, cache = install_gateway(monkeypatch, forward=malformed_forward)
+
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "malformed"}])).status_code == 200
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "malformed"}])).status_code == 200
+    assert forward.calls == 2
+    assert cache.set_calls == 0
+
+    error_forward = CountingForward(
+        response_body={"error": {"message": "provider down", "type": "provider_error"}},
+        status_code=500,
+    )
+    _, forward, cache = install_gateway(monkeypatch, forward=error_forward, cache=CountingCache())
+
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "error"}])).status_code == 500
+    assert post_chat(body=request_body(messages=[{"role": "user", "content": "error"}])).status_code == 500
+    assert forward.calls == 2
+    assert cache.set_calls == 0
 
 
 def test_cache_hit_does_not_invoke_litellm_or_downstream_stack(monkeypatch):

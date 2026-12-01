@@ -77,6 +77,20 @@ def test_unknown_fields_force_bypass():
     assert result.key is None
 
 
+def test_client_supplied_scope_metadata_forces_bypass():
+    result = build_exact_cache_key(request(metadata={"tenant_id": "tenant-1"}), identity(), settings())
+
+    assert not result.cacheable
+    assert result.reason_code == "client_supplied_scope_metadata"
+
+
+def test_unsupported_response_format_forces_bypass():
+    result = build_exact_cache_key(request(response_format={"type": "audio"}), identity(), settings())
+
+    assert not result.cacheable
+    assert result.reason_code == "unsupported_response_format"
+
+
 def test_key_and_schema_versions_change_namespace():
     base = build_exact_cache_key(request(), identity(), settings()).key
     key_v2 = build_exact_cache_key(request(), identity(), settings(key_version="v2")).key

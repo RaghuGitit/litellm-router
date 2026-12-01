@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cache_entry import CacheEntryRejected, deserialize_cache_entry, serialize_cache_entry
@@ -64,3 +66,16 @@ def test_corrupt_or_unknown_schema_entries_are_misses():
 
     assert deserialize_cache_entry(b"not-json", expected_schema_version="v1") is None
     assert deserialize_cache_entry(payload, expected_schema_version="v2") is None
+
+
+def test_unexpected_entry_or_metadata_fields_are_misses():
+    payload = serialize_cache_entry(response(), settings=settings(), ttl_seconds=60, scope_kind="USER")
+    raw = json.loads(payload.decode("utf-8"))
+    raw["unexpected"] = True
+
+    assert deserialize_cache_entry(json.dumps(raw).encode("utf-8"), expected_schema_version="v1") is None
+
+    raw = json.loads(payload.decode("utf-8"))
+    raw["metadata"]["unexpected"] = True
+
+    assert deserialize_cache_entry(json.dumps(raw).encode("utf-8"), expected_schema_version="v1") is None

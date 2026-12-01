@@ -20,6 +20,10 @@ class CacheEntry:
     metadata: dict[str, Any]
 
 
+ENTRY_FIELDS = frozenset({"schema_version", "status_code", "headers", "response", "metadata"})
+METADATA_FIELDS = frozenset({"created_at_unix", "ttl_seconds", "scope_kind", "key_version"})
+
+
 def serialize_cache_entry(
     response: Mapping[str, Any],
     *,
@@ -57,6 +61,8 @@ def deserialize_cache_entry(payload: bytes, *, expected_schema_version: str) -> 
         return None
     if not isinstance(raw, dict):
         return None
+    if set(raw) != ENTRY_FIELDS:
+        return None
     if raw.get("schema_version") != expected_schema_version:
         return None
     response = raw.get("response")
@@ -68,6 +74,8 @@ def deserialize_cache_entry(payload: bytes, *, expected_schema_version: str) -> 
     if not isinstance(headers, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in headers.items()):
         return None
     if not isinstance(response, dict) or not isinstance(metadata, dict):
+        return None
+    if set(metadata) != METADATA_FIELDS:
         return None
     return CacheEntry(status_code=status_code, headers=headers, response=response, metadata=metadata)
 

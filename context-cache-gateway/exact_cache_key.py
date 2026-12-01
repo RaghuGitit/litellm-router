@@ -3,10 +3,19 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 from config import ExactCacheSettings
-from identity import TrustedIdentity
+
+
+class CacheScopeIdentity(Protocol):
+    @property
+    def scope_kind(self) -> str:
+        ...
+
+    @property
+    def scope_value(self) -> str:
+        ...
 
 
 SUPPORTED_REQUEST_FIELDS = frozenset(
@@ -61,6 +70,22 @@ UNSUPPORTED_CACHE_FIELDS = frozenset(
 MESSAGE_FIELDS = frozenset({"role", "content", "name"})
 UNSUPPORTED_MESSAGE_FIELDS = frozenset({"tool_calls", "tool_call_id", "function_call"})
 UNSUPPORTED_MESSAGE_ROLES = frozenset({"tool", "function"})
+CLIENT_SUPPLIED_SCOPE_METADATA_FIELDS = frozenset(
+    {
+        "cache_entry",
+        "cache_key",
+        "cache_scope",
+        "organization_id",
+        "org_id",
+        "project_id",
+        "scope",
+        "team_id",
+        "tenant",
+        "tenant_id",
+        "user_id",
+    }
+)
+SUPPORTED_RESPONSE_FORMAT_TYPES = frozenset({"text", "json_object", "json_schema"})
 
 
 @dataclass(frozen=True)
@@ -74,7 +99,7 @@ class ExactCacheKeyResult:
 
 def build_exact_cache_key(
     request_body: Mapping[str, Any],
-    identity: TrustedIdentity,
+    identity: CacheScopeIdentity,
     settings: ExactCacheSettings,
 ) -> ExactCacheKeyResult:
     reason = _bypass_reason(request_body)
@@ -110,6 +135,12 @@ def _bypass_reason(request_body: Mapping[str, Any]) -> str | None:
     messages = request_body.get("messages")
     if not isinstance(messages, list) or not messages:
         return "missing_messages"
+    metadata = request_body.get("metadata")
+    if isinstance(metadata, Mapping) and set(metadata) & CLIENT_SUPPLIED_SCOPE_METADATA_FIELDS:
+        return "client_supplied_scope_metadata"
+    response_format_reason = _response_format_bypass_reason(request_body.get("response_format"))
+    if response_format_reason is not None:
+        return response_format_reason
     for field in UNSUPPORTED_CACHE_FIELDS:
         if field in request_body and request_body.get(field) not in (None, False):
             return f"unsupported_{field}"
@@ -127,6 +158,17 @@ def _bypass_reason(request_body: Mapping[str, Any]) -> str | None:
             return "unsupported_message_role"
         if "content" not in message:
             return "missing_message_content"
+    return None
+
+
+def _response_format_bypass_reason(response_format: Any) -> str | None:
+    if response_format is None:
+        return None
+    if not isinstance(response_format, Mapping):
+        return "unsupported_response_format"
+    response_format_type = response_format.get("type")
+    if response_format_type not in SUPPORTED_RESPONSE_FORMAT_TYPES:
+        return "unsupported_response_format"
     return None
 
 

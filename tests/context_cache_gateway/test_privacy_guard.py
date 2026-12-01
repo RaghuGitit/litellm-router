@@ -21,3 +21,13 @@ def test_configured_sensitive_marker_rejected_without_logging_matched_value(capl
     assert not result.allowed
     assert result.reason_code == "sensitive_marker_detected"
     assert marker not in caplog.text
+
+
+def test_credentials_and_secret_markers_are_rejected_without_logging_value(caplog):
+    secret = "sk-abcdefghijklmnopqrstuvwxyz"
+
+    result = inspect_cache_admission({"messages": [{"content": f"token={secret}"}]}, {"choices": []})
+
+    assert not result.allowed
+    assert result.reason_code == "secret_marker_detected"
+    assert secret not in caplog.text
